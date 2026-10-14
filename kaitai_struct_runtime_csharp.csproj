@@ -1,8 +1,10 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
-  <Sdk Name="DotNet.ReproducibleBuilds.Isolated" Version="1.2.25" />
+  <Sdk Name="DotNet.ReproducibleBuilds.Isolated" Version="1.2.39" />
 
   <PropertyGroup>
-    <TargetFramework>netstandard2.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsAotCompatible>true</IsAotCompatible>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>1701;1702;CS1591</NoWarn>
 
@@ -26,14 +28,24 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageIcon>icon.png</PackageIcon>
 
-    <Version>0.11.0.0</Version>
+    <Version>0.12.0-zerocopy.1</Version>
 
-    <PackageReleaseNotes>Update to version 0.11</PackageReleaseNotes>
+    <PackageReleaseNotes>Zero-copy build for .NET 10: KaitaiStream reads from ReadOnlyMemory&lt;byte&gt; or a memory-mapped file, adds Substream for kaitai-struct-compiler's zero-copy substreams, and reads primitives without allocating.</PackageReleaseNotes>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="DotNet.ReproducibleBuilds" Version="1.2.25" PrivateAssets="All"/>
+    <PackageReference Include="DotNet.ReproducibleBuilds" Version="1.2.39" PrivateAssets="All"/>
     <PackageReference Include="Microsoft.SourceLink.GitHub" Version="8.0.0" PrivateAssets="All"/>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="tests\**" />
+    <None Remove="tests\**" />
+    <EmbeddedResource Remove="tests\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Kaitai.Runtime.Tests" />
   </ItemGroup>
 
   <ItemGroup>

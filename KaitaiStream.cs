@@ -1,42 +1,197 @@
 using System;
-using System.Collections.Generic;
+using System.Buffers.Binary;
+using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
-using System.Linq;
-using System.Globalization;
+using System.Numerics;
+using System.Runtime.CompilerServices;
 
 namespace Kaitai
 {
     /// <summary>
     /// The base Kaitai stream which exposes an API for the Kaitai Struct framework.
-    /// It's based off a <code>BinaryReader</code>, which is a little-endian reader.
     /// </summary>
-    public partial class KaitaiStream : BinaryReader
+    /// <remarks>
+    /// The stream is a read-only view over a contiguous block of memory: a managed buffer, or a
+    /// memory-mapped file. Primitive reads decode straight from that memory without allocating,
+    /// and <see cref="Substream"/> / <see cref="ReadBytesAsMemory"/> hand out slices of it without
+    /// copying.
+    /// </remarks>
+    public partial class KaitaiStream : IDisposable
     {
         #region Constructors
 
-        public KaitaiStream(Stream stream) : base(stream)
+        /// <summary>
+        /// Creates a KaitaiStream over the contents of <paramref name="stream"/>.
+        /// </summary>
+        /// <remarks>
+        /// A <see cref="MemoryStream"/> whose buffer is publicly visible (see
+        /// <see cref="MemoryStream.TryGetBuffer"/>) is wrapped without copying; its buffer must not
+        /// be modified while this stream is in use. A <see cref="FileStream"/> too large for a byte
+        /// array is memory-mapped. Any other stream is read into memory once: a seekable stream
+        /// entirely (positions stay absolute, starting at its current position), a non-seekable one
+        /// from its current position to the end. Disposing this KaitaiStream disposes
+        /// <paramref name="stream"/>.
+        /// </remarks>
+        public KaitaiStream(Stream stream) : this(FromStream(stream))
         {
         }
 
         ///<summary>
-        /// Creates a KaitaiStream backed by a file (RO)
+        /// Creates a KaitaiStream backed by a file (RO). Files that fit in a byte array are read
+        /// into memory and closed right away; larger files are memory-mapped (see <see cref="MapFile"/>).
         ///</summary>
-        public KaitaiStream(string file) : base(File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+        public KaitaiStream(string file) : this(FromFile(file))
         {
         }
 
         ///<summary>
-        ///Creates a KaitaiStream backed by a byte buffer
+        ///Creates a KaitaiStream backed by a byte buffer. The buffer is not copied.
         ///</summary>
-        public KaitaiStream(byte[] bytes) : base(new MemoryStream(bytes))
+        public KaitaiStream(byte[] bytes) : this(new ReadOnlyMemory<byte>(bytes ?? throw new ArgumentNullException(nameof(bytes))))
         {
         }
 
+        ///<summary>
+        ///Creates a KaitaiStream backed by a memory region. The memory is not copied.
+        ///</summary>
+        public KaitaiStream(ReadOnlyMemory<byte> data)
+        {
+            _data = data;
+        }
+
+        /// <summary>
+        /// Creates a KaitaiStream over a memory-mapped, read-only view of a file, of any size.
+        /// </summary>
+        /// <remarks>
+        /// Pages are loaded by the OS on first access, so parsing only part of a large file only
+        /// reads that part. The file stays open and mapped until this stream is disposed (or, if it
+        /// never is, garbage collected). After disposal, reading from this stream, its substreams or
+        /// memory obtained from them throws <see cref="ObjectDisposedException"/>; spans obtained
+        /// earlier must not be used any more.
+        /// </remarks>
+        /// <param name="path">Path of the file to map</param>
+        public static KaitaiStream MapFile(string path)
+        {
+            FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            try
+            {
+                if (fs.Length == 0)
+                {
+                    fs.Dispose();
+                    return new KaitaiStream(ReadOnlyMemory<byte>.Empty);
+                }
+                return new KaitaiStream(FromRegion(MappedRegion.Map(fs, leaveOpen: false), null, 0));
+            }
+            catch
+            {
+                fs.Dispose();
+                throw;
+            }
+        }
+
+        private KaitaiStream(Init init)
+        {
+            _data = init.Data;
+            _ext = init.Ext;
+            _pos = init.Pos;
+        }
+
+        /// <summary>Constructor arguments computed by the static factory helpers below.</summary>
+        private readonly struct Init
+        {
+            public readonly ReadOnlyMemory<byte> Data;
+            public readonly Extension Ext;
+            public readonly long Pos;
+
+            public Init(ReadOnlyMemory<byte> data, Extension ext, long pos)
+            {
+                Data = data;
+                Ext = ext;
+                Pos = pos;
+            }
+        }
+
+        private static Init FromStream(Stream stream)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            Extension owner = new Extension { OwnedStream = stream };
+
+            if (stream is MemoryStream ms && ms.TryGetBuffer(out ArraySegment<byte> segment))
+                return new Init(segment, owner, ms.Position);
+
+            if (stream.CanSeek)
+            {
+                long start = stream.Position;
+                long length = stream.Length;
+                if (length > Array.MaxLength)
+                {
+                    if (stream is FileStream fs)
+                        return FromRegion(MappedRegion.Map(fs, leaveOpen: true), stream, start);
+                    throw new NotSupportedException("stream is " + length + " bytes long, but streams other than FileStream are limited to " + Array.MaxLength + " bytes");
+                }
+                byte[] buffer = GC.AllocateUninitializedArray<byte>((int) length);
+                stream.Position = 0;
+                stream.ReadExactly(buffer);
+                stream.Position = start;
+                return new Init(buffer, owner, start);
+            }
+
+            MemoryStream copy = new MemoryStream();
+            stream.CopyTo(copy);
+            return new Init(new ReadOnlyMemory<byte>(copy.GetBuffer(), 0, (int) copy.Length), owner, 0);
+        }
+
+        private static Init FromFile(string file)
+        {
+            if (new FileInfo(file).Length <= Array.MaxLength)
+                return new Init(File.ReadAllBytes(file), null, 0);
+            KaitaiStream mapped = MapFile(file);
+            return new Init(mapped._data, mapped._ext, 0);
+        }
+
+        /// <summary>
+        /// A root stream over a whole mapped region. Regions up to <see cref="MaxMemoryLength"/>
+        /// bytes are exposed as <see cref="ReadOnlyMemory{T}"/>; larger ones are read through
+        /// <see cref="Extension.Large"/>.
+        /// </summary>
+        private static Init FromRegion(MappedRegion region, Stream ownedStream, long pos)
+        {
+            Extension ext = new Extension { OwnedStream = ownedStream, OwnedRegion = region };
+            if (region.Length <= MaxMemoryLength)
+                return new Init(new MappedMemory(region, 0, (int) region.Length).Memory, ext, pos);
+
+            ext.Large = region;
+            ext.LargeLength = region.Length;
+            return new Init(ReadOnlyMemory<byte>.Empty, ext, pos);
+        }
+
+        /// <summary>
+        /// Largest stream exposed as <see cref="ReadOnlyMemory{T}"/>. Only lowered by tests, to
+        /// exercise the code path for mapped files beyond that size.
+        /// </summary>
+        internal static long MaxMemoryLength = int.MaxValue;
+
+        /// <summary>
+        /// State that only some streams have, kept out of line so that substreams stay small.
+        /// </summary>
+        private sealed class Extension
+        {
+            /// <summary>Stream disposed together with this KaitaiStream.</summary>
+            public Stream OwnedStream;
+            /// <summary>Mapping released together with this KaitaiStream.</summary>
+            public MappedRegion OwnedRegion;
+            /// <summary>If set, data is read from this region (a root stream over more than <see cref="MaxMemoryLength"/> bytes) instead of <see cref="_data"/>.</summary>
+            public MappedRegion Large;
+            public long LargeLength;
+        }
+
+        private readonly ReadOnlyMemory<byte> _data;
+        private readonly Extension _ext;
+        private long _pos;
         private int BitsLeft = 0;
         private ulong Bits = 0;
-
-        static readonly bool IsLittleEndian = BitConverter.IsLittleEndian;
 
         #endregion
 
@@ -47,7 +202,7 @@ namespace Kaitai
         /// </summary>
         public bool IsEof
         {
-            get { return BaseStream.Position >= BaseStream.Length && BitsLeft == 0; }
+            get { return _pos >= Length && BitsLeft == 0; }
         }
 
         /// <summary>
@@ -57,7 +212,9 @@ namespace Kaitai
         public void Seek(long position)
         {
             AlignToByte();
-            BaseStream.Seek(position, SeekOrigin.Begin);
+            if (position < 0)
+                throw new IOException("An attempt was made to move the position before the beginning of the stream.");
+            _pos = position;
         }
 
         /// <summary>
@@ -65,7 +222,7 @@ namespace Kaitai
         /// </summary>
         public long Pos
         {
-            get { return BaseStream.Position; }
+            get { return _pos; }
         }
 
         /// <summary>
@@ -73,7 +230,147 @@ namespace Kaitai
         /// </summary>
         public long Size
         {
-            get { return BaseStream.Length; }
+            get { return Length; }
+        }
+
+        private long Length
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get
+            {
+                Extension ext = _ext;
+                return ext == null || ext.Large == null ? _data.Length : ext.LargeLength;
+            }
+        }
+
+        /// <summary>
+        /// A read-only, seekable <see cref="Stream"/> over this stream's data. It shares the
+        /// position with this KaitaiStream: reading or seeking one moves the other.
+        /// </summary>
+        public Stream BaseStream
+        {
+            get { return new StreamView(this); }
+        }
+
+        #endregion
+
+        #region Zero-copy access
+
+        /// <summary>
+        /// The whole memory region this stream reads from, independent of the current position.
+        /// </summary>
+        /// <exception cref="NotSupportedException">The stream is a memory-mapped file larger than <see cref="int.MaxValue"/> bytes.</exception>
+        public ReadOnlyMemory<byte> AsMemory()
+        {
+            Extension ext = _ext;
+            if (ext != null && ext.Large != null)
+                throw new NotSupportedException("stream is " + ext.LargeLength + " bytes long, too large for ReadOnlyMemory<byte>");
+            return _data;
+        }
+
+        /// <summary>
+        /// Creates a stream over the next <paramref name="size"/> bytes and advances past them.
+        /// The new stream shares this stream's memory; nothing is copied.
+        /// </summary>
+        /// <param name="size">Size of the substream in bytes</param>
+        public KaitaiStream Substream(long size)
+        {
+            return new KaitaiStream(ReadBytesAsMemory(size));
+        }
+
+        /// <summary>
+        /// Reads a fixed number of bytes as a slice of the underlying memory, without copying.
+        /// </summary>
+        /// <param name="count">The number of bytes to read</param>
+        public ReadOnlyMemory<byte> ReadBytesAsMemory(long count)
+        {
+            AlignToByte();
+            int n = CheckCount(count);
+            long start = _pos;
+            Take(n);
+            Extension ext = _ext;
+            if (ext == null || ext.Large == null)
+                return _data.Slice((int) start, n);
+            return new MappedMemory(ext.Large, start, n).Memory;
+        }
+
+        /// <summary>
+        /// Reads a fixed number of bytes as a span over the underlying memory, without copying.
+        /// </summary>
+        /// <param name="count">The number of bytes to read</param>
+        public ReadOnlySpan<byte> ReadBytesAsSpan(long count)
+        {
+            AlignToByte();
+            return Take(CheckCount(count));
+        }
+
+        /// <summary>
+        /// Reads all the remaining bytes as a slice of the underlying memory, without copying.
+        /// </summary>
+        public ReadOnlyMemory<byte> ReadBytesFullAsMemory()
+        {
+            return ReadBytesAsMemory(Length - _pos);
+        }
+
+        /// <summary>
+        /// Advances the position by <paramref name="count"/> bytes and returns the bytes passed over.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ReadOnlySpan<byte> Take(int count)
+        {
+            Extension ext = _ext;
+            if (ext != null && ext.Large != null)
+                return TakeLarge(ext, count);
+
+            long start = _pos;
+            long end = start + count;
+            if ((ulong) end > (ulong) _data.Length)
+                ThrowEndOfStream(count);
+            _pos = end;
+            return _data.Span.Slice((int) start, count);
+        }
+
+        private ReadOnlySpan<byte> TakeLarge(Extension ext, int count)
+        {
+            long start = _pos;
+            long end = start + count;
+            if ((ulong) end > (ulong) ext.LargeLength)
+                ThrowEndOfStream(count);
+            ReadOnlySpan<byte> span = ext.Large.GetSpan(start, count);
+            _pos = end;
+            return span;
+        }
+
+        /// <summary>
+        /// The bytes from the current position to the end of the stream (empty if past the end),
+        /// but at most <see cref="int.MaxValue"/> of them.
+        /// </summary>
+        private ReadOnlySpan<byte> Remaining
+        {
+            get
+            {
+                Extension ext = _ext;
+                if (ext == null || ext.Large == null)
+                    return _pos >= _data.Length ? ReadOnlySpan<byte>.Empty : _data.Span.Slice((int) _pos);
+                if (_pos >= ext.LargeLength)
+                    return ReadOnlySpan<byte>.Empty;
+                return ext.Large.GetSpan(_pos, (int) Math.Min(ext.LargeLength - _pos, int.MaxValue));
+            }
+        }
+
+        private static int CheckCount(long count)
+        {
+            if (count < 0 || count > Int32.MaxValue)
+                throw new ArgumentOutOfRangeException("requested " + count + " bytes, while only non-negative int32 amount of bytes possible");
+            return (int) count;
+        }
+
+        [DoesNotReturn]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void ThrowEndOfStream(long count)
+        {
+            long available = Math.Max(0, Length - _pos);
+            throw new EndOfStreamException("requested " + count + " bytes, but got only " + available + " bytes");
         }
 
         #endregion
@@ -89,7 +386,7 @@ namespace Kaitai
         public sbyte ReadS1()
         {
             AlignToByte();
-            return ReadSByte();
+            return (sbyte) Take(1)[0];
         }
 
         #region Big-endian
@@ -101,7 +398,7 @@ namespace Kaitai
         public short ReadS2be()
         {
             AlignToByte();
-            return BitConverter.ToInt16(ReadBytesNormalisedBigEndian(2), 0);
+            return BinaryPrimitives.ReadInt16BigEndian(Take(2));
         }
 
         /// <summary>
@@ -111,7 +408,7 @@ namespace Kaitai
         public int ReadS4be()
         {
             AlignToByte();
-            return BitConverter.ToInt32(ReadBytesNormalisedBigEndian(4), 0);
+            return BinaryPrimitives.ReadInt32BigEndian(Take(4));
         }
 
         /// <summary>
@@ -121,7 +418,7 @@ namespace Kaitai
         public long ReadS8be()
         {
             AlignToByte();
-            return BitConverter.ToInt64(ReadBytesNormalisedBigEndian(8), 0);
+            return BinaryPrimitives.ReadInt64BigEndian(Take(8));
         }
 
         #endregion
@@ -135,7 +432,7 @@ namespace Kaitai
         public short ReadS2le()
         {
             AlignToByte();
-            return BitConverter.ToInt16(ReadBytesNormalisedLittleEndian(2), 0);
+            return BinaryPrimitives.ReadInt16LittleEndian(Take(2));
         }
 
         /// <summary>
@@ -145,7 +442,7 @@ namespace Kaitai
         public int ReadS4le()
         {
             AlignToByte();
-            return BitConverter.ToInt32(ReadBytesNormalisedLittleEndian(4), 0);
+            return BinaryPrimitives.ReadInt32LittleEndian(Take(4));
         }
 
         /// <summary>
@@ -155,7 +452,7 @@ namespace Kaitai
         public long ReadS8le()
         {
             AlignToByte();
-            return BitConverter.ToInt64(ReadBytesNormalisedLittleEndian(8), 0);
+            return BinaryPrimitives.ReadInt64LittleEndian(Take(8));
         }
 
         #endregion
@@ -171,7 +468,7 @@ namespace Kaitai
         public byte ReadU1()
         {
             AlignToByte();
-            return ReadByte();
+            return Take(1)[0];
         }
 
         #region Big-endian
@@ -183,7 +480,7 @@ namespace Kaitai
         public ushort ReadU2be()
         {
             AlignToByte();
-            return BitConverter.ToUInt16(ReadBytesNormalisedBigEndian(2), 0);
+            return BinaryPrimitives.ReadUInt16BigEndian(Take(2));
         }
 
         /// <summary>
@@ -193,7 +490,7 @@ namespace Kaitai
         public uint ReadU4be()
         {
             AlignToByte();
-            return BitConverter.ToUInt32(ReadBytesNormalisedBigEndian(4), 0);
+            return BinaryPrimitives.ReadUInt32BigEndian(Take(4));
         }
 
         /// <summary>
@@ -203,7 +500,7 @@ namespace Kaitai
         public ulong ReadU8be()
         {
             AlignToByte();
-            return BitConverter.ToUInt64(ReadBytesNormalisedBigEndian(8), 0);
+            return BinaryPrimitives.ReadUInt64BigEndian(Take(8));
         }
 
         #endregion
@@ -217,7 +514,7 @@ namespace Kaitai
         public ushort ReadU2le()
         {
             AlignToByte();
-            return BitConverter.ToUInt16(ReadBytesNormalisedLittleEndian(2), 0);
+            return BinaryPrimitives.ReadUInt16LittleEndian(Take(2));
         }
 
         /// <summary>
@@ -227,7 +524,7 @@ namespace Kaitai
         public uint ReadU4le()
         {
             AlignToByte();
-            return BitConverter.ToUInt32(ReadBytesNormalisedLittleEndian(4), 0);
+            return BinaryPrimitives.ReadUInt32LittleEndian(Take(4));
         }
 
         /// <summary>
@@ -237,7 +534,7 @@ namespace Kaitai
         public ulong ReadU8le()
         {
             AlignToByte();
-            return BitConverter.ToUInt64(ReadBytesNormalisedLittleEndian(8), 0);
+            return BinaryPrimitives.ReadUInt64LittleEndian(Take(8));
         }
 
         #endregion
@@ -257,7 +554,7 @@ namespace Kaitai
         public float ReadF4be()
         {
             AlignToByte();
-            return BitConverter.ToSingle(ReadBytesNormalisedBigEndian(4), 0);
+            return BinaryPrimitives.ReadSingleBigEndian(Take(4));
         }
 
         /// <summary>
@@ -267,7 +564,7 @@ namespace Kaitai
         public double ReadF8be()
         {
             AlignToByte();
-            return BitConverter.ToDouble(ReadBytesNormalisedBigEndian(8), 0);
+            return BinaryPrimitives.ReadDoubleBigEndian(Take(8));
         }
 
         #endregion
@@ -281,7 +578,7 @@ namespace Kaitai
         public float ReadF4le()
         {
             AlignToByte();
-            return BitConverter.ToSingle(ReadBytesNormalisedLittleEndian(4), 0);
+            return BinaryPrimitives.ReadSingleLittleEndian(Take(4));
         }
 
         /// <summary>
@@ -291,7 +588,7 @@ namespace Kaitai
         public double ReadF8le()
         {
             AlignToByte();
-            return BitConverter.ToDouble(ReadBytesNormalisedLittleEndian(8), 0);
+            return BinaryPrimitives.ReadDoubleLittleEndian(Take(8));
         }
 
         #endregion
@@ -323,7 +620,7 @@ namespace Kaitai
                 // 8 bits => 1 byte
                 // 9 bits => 2 bytes
                 int bytesNeeded = ((bitsNeeded - 1) / 8) + 1; // `ceil(bitsNeeded / 8)`
-                byte[] buf = base.ReadBytes(bytesNeeded);
+                ReadOnlySpan<byte> buf = Take(bytesNeeded);
                 for (int i = 0; i < bytesNeeded; i++)
                 {
                     res = res << 8 | buf[i];
@@ -365,7 +662,7 @@ namespace Kaitai
                 // 8 bits => 1 byte
                 // 9 bits => 2 bytes
                 int bytesNeeded = ((bitsNeeded - 1) / 8) + 1; // `ceil(bitsNeeded / 8)`
-                byte[] buf = base.ReadBytes(bytesNeeded);
+                ReadOnlySpan<byte> buf = Take(bytesNeeded);
                 for (int i = 0; i < bytesNeeded; i++)
                 {
                     res |= ((ulong)buf[i]) << (i * 8);
@@ -408,12 +705,7 @@ namespace Kaitai
         public byte[] ReadBytes(long count)
         {
             AlignToByte();
-            if (count < 0 || count > Int32.MaxValue)
-                throw new ArgumentOutOfRangeException("requested " + count + " bytes, while only non-negative int32 amount of bytes possible");
-            byte[] bytes = base.ReadBytes((int) count);
-            if (bytes.Length < count)
-                throw new EndOfStreamException("requested " + count + " bytes, but got only " + bytes.Length + " bytes");
-            return bytes;
+            return Take(CheckCount(count)).ToArray();
         }
 
         /// <summary>
@@ -426,10 +718,7 @@ namespace Kaitai
             AlignToByte();
             if (count > Int32.MaxValue)
                 throw new ArgumentOutOfRangeException("requested " + count + " bytes, while only non-negative int32 amount of bytes possible");
-            byte[] bytes = base.ReadBytes((int)count);
-            if (bytes.Length < (int)count)
-                throw new EndOfStreamException("requested " + count + " bytes, but got only " + bytes.Length + " bytes");
-            return bytes;
+            return Take((int) count).ToArray();
         }
 
         /// <summary>
@@ -440,7 +729,7 @@ namespace Kaitai
         protected byte[] ReadBytesNormalisedLittleEndian(int count)
         {
             byte[] bytes = ReadBytes(count);
-            if (!IsLittleEndian) Array.Reverse(bytes);
+            if (!BitConverter.IsLittleEndian) Array.Reverse(bytes);
             return bytes;
         }
 
@@ -452,7 +741,7 @@ namespace Kaitai
         protected byte[] ReadBytesNormalisedBigEndian(int count)
         {
             byte[] bytes = ReadBytes(count);
-            if (IsLittleEndian) Array.Reverse(bytes);
+            if (BitConverter.IsLittleEndian) Array.Reverse(bytes);
             return bytes;
         }
 
@@ -463,7 +752,7 @@ namespace Kaitai
         public byte[] ReadBytesFull()
         {
             AlignToByte();
-            return ReadBytes(BaseStream.Length - BaseStream.Position);
+            return ReadBytes(Length - _pos);
         }
 
         /// <summary>
@@ -477,53 +766,66 @@ namespace Kaitai
         public byte[] ReadBytesTerm(byte term, bool includeTerm, bool consumeTerm, bool eosError)
         {
             AlignToByte();
-            // TODO: check if `System.IO.MemoryStream` would be a better choice than `List<byte>`
-            List<byte> bytes = new List<byte>();
-            while (true)
+            ReadOnlySpan<byte> rest = Remaining;
+            int i = rest.IndexOf(term);
+            if (i < 0)
             {
-                if (IsEof)
-                {
-                    if (eosError) throw new EndOfStreamException(string.Format("End of stream reached, but no terminator `{0}` found", term));
-                    break;
-                }
-
-                byte b = ReadByte();
-                if (b == term)
-                {
-                    if (includeTerm) bytes.Add(b);
-                    if (!consumeTerm) Seek(Pos - 1);
-                    break;
-                }
-                bytes.Add(b);
+                if (_pos + rest.Length < Length)
+                    throw new NotSupportedException("no terminator within the next " + rest.Length + " bytes, the most a byte array can hold");
+                if (eosError) throw new EndOfStreamException(string.Format("End of stream reached, but no terminator `{0}` found", term));
+                _pos += rest.Length;
+                return rest.ToArray();
             }
-            return bytes.ToArray();
+
+            byte[] bytes = rest.Slice(0, includeTerm ? i + 1 : i).ToArray();
+            _pos += consumeTerm ? i + 1 : i;
+            return bytes;
         }
 
         public byte[] ReadBytesTermMulti(byte[] term, bool includeTerm, bool consumeTerm, bool eosError)
         {
             AlignToByte();
             int unitSize = term.Length;
-            // TODO: check if `System.IO.MemoryStream` would be a better choice than `List<byte>`
-            List<byte> bytes = new List<byte>();
-            while (true)
+            ReadOnlySpan<byte> rest = Remaining;
+            int i = IndexOfAligned(rest, term);
+            if (i < 0)
             {
-                byte[] c = base.ReadBytes(unitSize);
-                if (c.Length < unitSize)
-                {
-                    if (eosError) throw new EndOfStreamException(string.Format("End of stream reached, but no terminator `{0}` found", term));
-
-                    bytes.AddRange(c);
-                    break;
-                }
-                if (ByteArrayCompare(c, term) == 0)
-                {
-                    if (includeTerm) bytes.AddRange(c);
-                    if (!consumeTerm) Seek(Pos - unitSize);
-                    break;
-                }
-                bytes.AddRange(c);
+                if (_pos + rest.Length < Length)
+                    throw new NotSupportedException("no terminator within the next " + rest.Length + " bytes, the most a byte array can hold");
+                if (eosError) throw new EndOfStreamException(string.Format("End of stream reached, but no terminator `{0}` found", Convert.ToHexString(term)));
+                _pos += rest.Length;
+                return rest.ToArray();
             }
-            return bytes.ToArray();
+
+            byte[] bytes = rest.Slice(0, includeTerm ? i + unitSize : i).ToArray();
+            _pos += consumeTerm ? i + unitSize : i;
+            return bytes;
+        }
+
+        /// <summary>
+        /// Finds the first occurrence of <paramref name="term"/> that starts at a multiple of its
+        /// length, i.e. the first unit of <c>term.Length</c> bytes that equals <paramref name="term"/>.
+        /// </summary>
+        /// <returns>Index of the occurrence, or <c>-1</c> if there is none.</returns>
+        private static int IndexOfAligned(ReadOnlySpan<byte> src, ReadOnlySpan<byte> term)
+        {
+            int unitSize = term.Length;
+            if (unitSize == 0)
+                return 0;
+
+            int from = 0;
+            while (from < src.Length)
+            {
+                int found = src.Slice(from).IndexOf(term);
+                if (found < 0)
+                    return -1;
+                int i = from + found;
+                if (i % unitSize == 0)
+                    return i;
+                // misaligned match: resume at the next unit boundary after it
+                from = (i / unitSize + 1) * unitSize;
+            }
+            return -1;
         }
 
         /// <summary>
@@ -536,72 +838,54 @@ namespace Kaitai
         {
             byte[] bytes = ReadBytes(expected.Length);
 
-            if (bytes.Length != expected.Length)
+            if (!bytes.AsSpan().SequenceEqual(expected))
             {
                 throw new Exception(string.Format("Expected bytes: {0} ({1} bytes), Instead got: {2} ({3} bytes)", Convert.ToBase64String(expected), expected.Length, Convert.ToBase64String(bytes), bytes.Length));
-            }
-            for (int i = 0; i < bytes.Length; i++)
-            {
-                if (bytes[i] != expected[i])
-                {
-                    throw new Exception(string.Format("Expected bytes: {0} ({1} bytes), Instead got: {2} ({3} bytes)", Convert.ToBase64String(expected), expected.Length, Convert.ToBase64String(bytes), bytes.Length));
-                }
             }
 
             return bytes;
         }
 
+        /// <summary>
+        /// Strips trailing <paramref name="padByte"/> bytes. Returns <paramref name="src"/> itself
+        /// if there is nothing to strip.
+        /// </summary>
         public static byte[] BytesStripRight(byte[] src, byte padByte)
         {
-            int newLen = src.Length;
-            while (newLen > 0 && src[newLen - 1] == padByte)
-                newLen--;
-
-            byte[] dst = new byte[newLen];
-            Array.Copy(src, dst, newLen);
-            return dst;
+            ReadOnlySpan<byte> stripped = src.AsSpan().TrimEnd(padByte);
+            return stripped.Length == src.Length ? src : stripped.ToArray();
         }
 
+        /// <summary>
+        /// Cuts <paramref name="src"/> at the first <paramref name="term"/> byte. Returns
+        /// <paramref name="src"/> itself if the result would be identical.
+        /// </summary>
         public static byte[] BytesTerminate(byte[] src, byte term, bool includeTerm)
         {
-            int newLen = 0;
-            int maxLen = src.Length;
-
-            while (newLen < maxLen && src[newLen] != term)
+            int newLen = src.AsSpan().IndexOf(term);
+            if (newLen < 0)
+                return src;
+            if (includeTerm)
                 newLen++;
-
-            if (includeTerm && newLen < maxLen)
-                newLen++;
-
-            byte[] dst = new byte[newLen];
-            Array.Copy(src, dst, newLen);
-            return dst;
+            return newLen == src.Length ? src : src.AsSpan(0, newLen).ToArray();
         }
 
+        /// <summary>
+        /// Cuts <paramref name="src"/> at the first <paramref name="term"/> unit aligned to the
+        /// terminator length. Returns <paramref name="src"/> itself if the result would be identical.
+        /// </summary>
         public static byte[] BytesTerminateMulti(byte[] src, byte[] term, bool includeTerm)
         {
             int unitSize = term.Length;
             if (unitSize == 0) {
-                return new byte[0];
+                return Array.Empty<byte>();
             }
-            int newLen = src.Length;
-            int iTerm = 0;
-            for (int iSrc = 0; iSrc < src.Length;) {
-                if (src[iSrc] != term[iTerm]) {
-                    iSrc += unitSize - iTerm;
-                    iTerm = 0;
-                    continue;
-                }
-                iSrc++;
-                iTerm++;
-                if (iTerm == unitSize) {
-                    newLen = iSrc - (includeTerm ? 0 : unitSize);
-                    break;
-                }
-            }
-            byte[] dst = new byte[newLen];
-            Array.Copy(src, dst, newLen);
-            return dst;
+            int newLen = IndexOfAligned(src, term);
+            if (newLen < 0)
+                return src;
+            if (includeTerm)
+                newLen += unitSize;
+            return newLen == src.Length ? src : src.AsSpan(0, newLen).ToArray();
         }
 
         #endregion
@@ -616,10 +900,22 @@ namespace Kaitai
         /// <returns>Processed data</returns>
         public byte[] ProcessXor(byte[] value, int key)
         {
-            byte[] result = new byte[value.Length];
-            for (int i = 0; i < value.Length; i++)
+            byte k = (byte) key;
+            byte[] result = GC.AllocateUninitializedArray<byte>(value.Length);
+            ReadOnlySpan<byte> src = value;
+            Span<byte> dst = result;
+            int i = 0;
+            if (Vector.IsHardwareAccelerated)
             {
-                result[i] = (byte)(value[i] ^ key);
+                Vector<byte> keyVector = new Vector<byte>(k);
+                for (; i <= src.Length - Vector<byte>.Count; i += Vector<byte>.Count)
+                {
+                    (new Vector<byte>(src.Slice(i)) ^ keyVector).CopyTo(dst.Slice(i));
+                }
+            }
+            for (; i < src.Length; i++)
+            {
+                dst[i] = (byte) (src[i] ^ k);
             }
             return result;
         }
@@ -633,11 +929,15 @@ namespace Kaitai
         /// <returns>Processed data</returns>
         public byte[] ProcessXor(byte[] value, byte[] key)
         {
+            if (key.Length == 1)
+                return ProcessXor(value, key[0]);
+
             int keyLen = key.Length;
-            byte[] result = new byte[value.Length];
-            for (int i = 0, j = 0; i < value.Length; i++, j = (j + 1) % keyLen)
+            byte[] result = GC.AllocateUninitializedArray<byte>(value.Length);
+            for (int i = 0, j = 0; i < value.Length; i++)
             {
                 result[i] = (byte)(value[i] ^ key[j]);
+                if (++j == keyLen) j = 0;
             }
             return result;
         }
@@ -655,21 +955,30 @@ namespace Kaitai
             if (amount > 7 || amount < -7) throw new ArgumentException("Rotation of more than 7 cannot be performed.", "amount");
             if (amount < 0) amount += 8; // Rotation of -2 is the same as rotation of +6
 
-            byte[] r = new byte[data.Length];
             switch (groupSize)
             {
                 case 1:
-                    for (int i = 0; i < data.Length; i++)
+                    byte[] r = GC.AllocateUninitializedArray<byte>(data.Length);
+                    ReadOnlySpan<byte> src = data;
+                    Span<byte> dst = r;
+                    int i = 0;
+                    if (Vector.IsHardwareAccelerated)
                     {
-                        byte bits = data[i];
-                        // https://stackoverflow.com/a/812039
-                        r[i] = (byte) ((bits << amount) | (bits >> (8 - amount)));
+                        for (; i <= src.Length - Vector<byte>.Count; i += Vector<byte>.Count)
+                        {
+                            Vector<byte> bits = new Vector<byte>(src.Slice(i));
+                            (Vector.ShiftLeft(bits, amount) | Vector.ShiftRightLogical(bits, 8 - amount)).CopyTo(dst.Slice(i));
+                        }
                     }
-                    break;
+                    for (; i < src.Length; i++)
+                    {
+                        // https://stackoverflow.com/a/812039
+                        dst[i] = (byte) ((src[i] << amount) | (src[i] >> (8 - amount)));
+                    }
+                    return r;
                 default:
                     throw new NotImplementedException(string.Format("Unable to rotate a group of {0} bytes yet", groupSize));
             }
-            return r;
         }
 
         /// <summary>
@@ -759,37 +1068,128 @@ namespace Kaitai
         {
             if (a == b)
                 return 0;
-            int al = a.Length;
-            int bl = b.Length;
-            int minLen = al < bl ? al : bl;
-            for (int i = 0; i < minLen; i++) {
-                int cmp = a[i] - b[i];
-                if (cmp != 0)
-                    return cmp;
-            }
-
-            // Reached the end of at least one of the arrays
-            if (al == bl) {
-                return 0;
-            } else {
-                return al - bl;
-            }
+            return a.AsSpan().SequenceCompareTo(b);
         }
 
         /// <summary>
         /// Reverses the string, Unicode-aware.
         /// </summary>
-        /// <a href="https://stackoverflow.com/a/15029493">taken from here</a>
         public static string StringReverse(string s)
         {
-            TextElementEnumerator enumerator = StringInfo.GetTextElementEnumerator(s);
+            return string.Create(s.Length, s, static (dst, src) =>
+            {
+                ReadOnlySpan<char> rest = src;
+                int end = dst.Length;
+                while (!rest.IsEmpty)
+                {
+                    int len = StringInfo.GetNextTextElementLength(rest);
+                    end -= len;
+                    rest.Slice(0, len).CopyTo(dst.Slice(end));
+                    rest = rest.Slice(len);
+                }
+            });
+        }
 
-            List<string> elements = new List<string>();
-            while (enumerator.MoveNext())
-                elements.Add(enumerator.GetTextElement());
+        #endregion
 
-            elements.Reverse();
-            return string.Concat(elements);
+        #region IDisposable
+
+        /// <summary>
+        /// Disposes the <see cref="Stream"/> this KaitaiStream was created from, if any, and
+        /// unmaps a memory-mapped file (see <see cref="MapFile"/>). Data read into managed memory
+        /// stays readable.
+        /// </summary>
+        public void Dispose()
+        {
+            Extension ext = _ext;
+            if (ext != null)
+            {
+                ext.OwnedRegion?.Dispose();
+                ext.OwnedRegion = null;
+                ext.OwnedStream?.Dispose();
+                ext.OwnedStream = null;
+            }
+            GC.SuppressFinalize(this);
+        }
+
+        /// <summary>
+        /// Same as <see cref="Dispose"/>.
+        /// </summary>
+        public void Close()
+        {
+            Dispose();
+        }
+
+        #endregion
+
+        #region Stream view
+
+        /// <summary>
+        /// The <see cref="Stream"/> returned by <see cref="BaseStream"/>: reads and seeks go
+        /// straight to the owning KaitaiStream's data and position.
+        /// </summary>
+        private sealed class StreamView : Stream
+        {
+            private readonly KaitaiStream _io;
+
+            public StreamView(KaitaiStream io)
+            {
+                _io = io;
+            }
+
+            public override bool CanRead => true;
+            public override bool CanSeek => true;
+            public override bool CanWrite => false;
+            public override long Length => _io.Length;
+
+            public override long Position
+            {
+                get => _io._pos;
+                set => Seek(value, SeekOrigin.Begin);
+            }
+
+            public override int Read(Span<byte> buffer)
+            {
+                long available = _io.Length - _io._pos;
+                if (available <= 0 || buffer.IsEmpty)
+                    return 0;
+                int n = (int) Math.Min(buffer.Length, available);
+                _io.Take(n).CopyTo(buffer);
+                return n;
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                ValidateBufferArguments(buffer, offset, count);
+                return Read(buffer.AsSpan(offset, count));
+            }
+
+            public override int ReadByte()
+            {
+                return _io._pos < _io.Length ? _io.Take(1)[0] : -1;
+            }
+
+            public override long Seek(long offset, SeekOrigin origin)
+            {
+                long position = origin switch
+                {
+                    SeekOrigin.Begin => offset,
+                    SeekOrigin.Current => _io._pos + offset,
+                    SeekOrigin.End => _io.Length + offset,
+                    _ => throw new ArgumentException("Invalid seek origin.", nameof(origin)),
+                };
+                if (position < 0)
+                    throw new IOException("An attempt was made to move the position before the beginning of the stream.");
+                _io._pos = position;
+                return position;
+            }
+
+            public override void Flush()
+            {
+            }
+
+            public override void SetLength(long value) => throw new NotSupportedException("Stream does not support writing.");
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException("Stream does not support writing.");
         }
 
         #endregion
